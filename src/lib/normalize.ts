@@ -14,111 +14,46 @@ export function toTaiwanTime(utcStr: string | null): string | null {
   return d.toLocaleString('sv-SE', { timeZone: 'Asia/Taipei' }).replace(',', '');
 }
 
-function getCurrentYearTaiwan(): number {
-  return parseInt(getTodayTaiwan().substring(0, 4), 10);
-}
-
-// ── Date Parsing ──
-
 export interface DateRange {
   start: string | null;
   end: string | null;
 }
 
-/**
- * Parse Chinese date range strings from cpok.tw tables.
- *
- * Supported formats:
- *   "2026/1/5~2/6"      → { start: "2026-01-05", end: "2026-02-06" }
- *   "2026/1/5~2026/2/6"  → { start: "2026-01-05", end: "2026-02-06" }
- *   "~2026/1/13"         → { start: null, end: "2026-01-13" }
- *   "8/1~8/3"            → { start: "2026-08-01", end: "2026-08-03" }  (short form)
- *   "~12/31"             → { start: null, end: "2026-12-31" }           (short form)
- *   "~2910/12/31"        → { start: null, end: null }                   (anomalous year)
- *   "到公告截止"           → { start: null, end: null }
- */
-export function parseDateRange(raw: string): DateRange {
-  if (!raw) return { start: null, end: null };
-
-  const trimmed = raw.replace(/\s+/g, '').trim();
-
-  // Strip trailing notes like "兌換期限：2026/1/31"
-  const cleanDate = trimmed.replace(/兌換期限：?\d{4}\/\d{1,2}\/\d{1,2}/g, '').trim();
-
-  // Pattern: "2026/1/5~2/6" or "2026/1/5~2026/2/6"
-  const fullRange = cleanDate.match(
-    /(\d{4})\/(\d{1,2})\/(\d{1,2})[~\-至](\d{1,4})\/?(\d{0,2})\/?(\d{0,2})/
-  );
-  if (fullRange) {
-    const year = fullRange[1];
-    const endPart1 = fullRange[4];
-    const endPart2 = fullRange[5];
-    const endPart3 = fullRange[6];
-
-    const start = formatDate(year, fullRange[2], fullRange[3]);
-    const yearNum = parseInt(year, 10);
-    if (yearNum > 2100) return { start: null, end: null };
-
-    let end: string;
-    if (endPart1.length === 4) {
-      if (parseInt(endPart1, 10) > 2100) return { start: null, end: null };
-      end = formatDate(endPart1, endPart2, endPart3);
-    } else {
-      end = formatDate(year, endPart1, endPart2);
-    }
-    return { start, end };
-  }
-
-  // Pattern: "~2026/1/13" or "-2026/1/13"
-  const endOnly = cleanDate.match(/[~\-至](\d{4})\/(\d{1,2})\/(\d{1,2})/);
-  if (endOnly) {
-    const yearNum = parseInt(endOnly[1], 10);
-    if (yearNum > 2100) return { start: null, end: null };
-    return { start: null, end: formatDate(endOnly[1], endOnly[2], endOnly[3]) };
-  }
-
-  // Short-form range: "8/1~8/3" or "1/5~2/6" (no year)
-  const shortRange = cleanDate.match(
-    /(\d{1,2})\/(\d{1,2})[~\-至](\d{1,2})\/(\d{1,2})/
-  );
-  if (shortRange) {
-    const year = inferYear(parseInt(shortRange[1], 10), parseInt(shortRange[2], 10));
-    const start = formatDate(String(year), shortRange[1], shortRange[2]);
-    const endMonth = parseInt(shortRange[3], 10);
-    const endDay = parseInt(shortRange[4], 10);
-    const endYear = endMonth < parseInt(shortRange[1], 10) ? year + 1 : year;
-    const end = formatDate(String(endYear), shortRange[3], shortRange[4]);
-    return { start, end };
-  }
-
-  // Short-form end only: "~12/31" or "~1/15"
-  const shortEndOnly = cleanDate.match(/[~\-至](\d{1,2})\/(\d{1,2})$/);
-  if (shortEndOnly) {
-    const month = parseInt(shortEndOnly[1], 10);
-    const day = parseInt(shortEndOnly[2], 10);
-    const year = inferYear(month, day);
-    return { start: null, end: formatDate(String(year), shortEndOnly[1], shortEndOnly[2]) };
-  }
-
-  // Pattern: "2026/1/5~" (start only, no end)
-  const startOnly = cleanDate.match(/(\d{4})\/(\d{1,2})\/(\d{1,2})[~\-至]$/);
-  if (startOnly) {
-    return { start: formatDate(startOnly[1], startOnly[2], startOnly[3]), end: null };
-  }
-
-  return { start: null, end: null };
+function calendarDate(year: number, month: number, day: number): string | null {
+  if (year < 2000 || year > 2100) return null;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return date.toISOString().slice(0, 10);
 }
 
-/** Infer the year for a short-form date. If the date has already passed this year, use next year. */
-function inferYear(month: number, day: number): number {
-  const currentYear = getCurrentYearTaiwan();
-  const today = getTodayTaiwan();
-  const candidate = `${currentYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  return candidate >= today ? currentYear : currentYear + 1;
+// Anchor yearless dates to the article, allowing adjacent months across New Year.
+// Passing the start of a promotion never advances it to next year.
+function inferYear(month: number, reference: string): number {
+  const [year, refMonth] = reference.split('-').map(Number);
+  if (refMonth <= 2 && month >= 11) return year - 1;
+  if (refMonth >= 11 && month <= 2) return year + 1;
+  return year;
 }
 
-function formatDate(year: string, month: string, day: string): string {
-  return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+export function parseDateRange(raw: string, reference = getTodayTaiwan()): DateRange {
+  const unknown = { start: null, end: null };
+  const text = (raw || '').replace(/\s+/g, '').split(/(?:兌換|使用)期限/)[0]
+    .replace(/[～–—至-]/g, '~').replace(/\([日一二三四五六]\)|（[日一二三四五六]）/g, '');
+  const range = text.match(/(?:(?:(\d{4})\/)?(\d{1,2})\/(\d{1,2}))?~(?:(?:(\d{4})\/)?(\d{1,2})\/(\d{1,2}))?/);
+  if (!range) {
+    const single = text.match(/^(?:(\d{4})\/)?(\d{1,2})\/(\d{1,2})(?:當天|限定)?$/);
+    if (!single) return unknown;
+    const day = calendarDate(Number(single[1]) || inferYear(+single[2], reference), +single[2], +single[3]);
+    return { start: day, end: day };
+  }
+  const [, sy, sm, sd, ey, em, ed] = range;
+  const rollover = Number(sm) > Number(em) ? 1 : 0;
+  const startYear = sy ? +sy : ey ? +ey - rollover : inferYear(Number(sm || em), reference);
+  const endYear = ey ? +ey : startYear + rollover;
+  const start = sm ? calendarDate(startYear, +sm, +sd) : null;
+  const end = em ? calendarDate(endYear, +em, +ed) : null;
+  if ((sm && !start) || (em && !end) || (start && end && end < start)) return unknown;
+  return { start, end };
 }
 
 // ── Deal Type Normalization ──
@@ -178,7 +113,7 @@ export interface NormalizedPromotion {
   end_date: string | null;
 }
 
-export function normalizeRow(row: string[], brand: string): NormalizedPromotion | null {
+export function normalizeRow(row: string[], brand: string, reference?: string): NormalizedPromotion | null {
   if (row.length < 2) return null;
 
   const product_name = row[0]?.trim();
@@ -204,7 +139,7 @@ export function normalizeRow(row: string[], brand: string): NormalizedPromotion 
     }
   }
 
-  const { start, end } = parseDateRange(date_range);
+  const { start, end } = parseDateRange(date_range, reference);
 
   return {
     product_name,

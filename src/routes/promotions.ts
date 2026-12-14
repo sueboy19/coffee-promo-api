@@ -1,12 +1,12 @@
 import { Hono } from 'hono';
-import { DB } from '../lib/db';
-import { classifyProduct, PRODUCT_CATEGORY_LABELS, toTaiwanTime } from '../lib/normalize';
+import { ACTIVE_WINDOW, DB } from '../lib/db';
+import { classifyProduct, getTodayTaiwan, PRODUCT_CATEGORY_LABELS, toTaiwanTime } from '../lib/normalize';
 import type { Promotion, PromotionStatus, ProductCategory, StoreBrand, DealCategory } from '../types';
 
-const VALID_BRANDS: readonly string[] = ['7-11', 'familymart'];
+const VALID_BRANDS: readonly string[] = ['7-11', 'familymart', 'pxmart', 'simplemart', 'hilife', 'okmart'];
 const VALID_STATUSES: readonly string[] = ['upcoming', 'active', 'expired'];
 const VALID_DEAL_CATEGORIES: readonly string[] = ['bogo', 'buy_n_get_m', 'discount', 'fixed_price', 'bundle', 'other'];
-const CACHE_KEY_PREFIX = 'coffee-promo-api:active';
+const CACHE_KEY_PREFIX = '/promotions/active/';
 const CACHE_TTL = 300;
 
 const router = new Hono<{ Bindings: Env }>();
@@ -115,7 +115,7 @@ router.get('/promotions/active', async (c) => {
   try {
     const brand = validateEnum(c.req.query('brand'), VALID_BRANDS, 'brand') as StoreBrand | undefined;
 
-    const cacheKey = `${CACHE_KEY_PREFIX}:${brand || 'all'}`;
+    const cacheKey = `${CACHE_KEY_PREFIX}${getTodayTaiwan()}/${brand || 'all'}`;
     const cache = caches.default;
     const cachedResponse = await cache.match(new Request(new URL(cacheKey, c.req.url)));
 
@@ -135,7 +135,7 @@ router.get('/promotions/active', async (c) => {
     const response = new Response(body, {
       headers: {
         'Content-Type': 'application/json',
-        'Cache-Control': `public, max-age=${CACHE_TTL}`,
+        'Cache-Control': `public, max-age=${Math.min(CACHE_TTL, 86400 - (Math.floor(Date.now() / 1000) + 28800) % 86400)}`,
         'X-Cache': 'MISS',
       },
     });
@@ -192,8 +192,7 @@ router.get('/health', async (c) => {
       db.getLatestScrapeLog('cpok-7-11'),
       db.getLatestScrapeLog('cpok-familymart'),
       db.d1
-        .prepare('SELECT COUNT(*) as total FROM promotions WHERE status = ?')
-        .bind('active')
+        .prepare(`SELECT COUNT(*) as total FROM promotion_catalog WHERE ${ACTIVE_WINDOW}`)
         .first<{ total: number }>(),
     ]);
 

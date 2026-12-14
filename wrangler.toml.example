@@ -12,7 +12,7 @@ database_name = "coffee-promo-db"
 database_id = "00000000-0000-0000-0000-000000000000"  # 本地 dev 佔位，正式環境需替換
 
 [triggers]
-crons = ["0 6 * * *"]
+crons = ["0 * * * *"]
 
 [vars]
 ENVIRONMENT = "development"
@@ -25,7 +25,7 @@ name = "coffee-promo-api-prod"
 compatibility_flags = ["nodejs_compat"]
 
 [env.production.triggers]
-crons = ["0 6 * * *"]
+crons = ["0 * * * *"]
 
 [env.production.vars]
 ENVIRONMENT = "production"

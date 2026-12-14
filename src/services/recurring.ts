@@ -19,7 +19,7 @@ const RECURRING_RULES: RecurringRule[] = [
     deal_type: '第2杯10元',
     deal_category: 'discount',
     pattern: 'monday-coffee',
-    dayMatch: (d) => d.getDay() === 1,
+    dayMatch: (d) => d.getUTCDay() === 1,
     startOffset: 0,
     endOffset: 0,
   },
@@ -29,7 +29,7 @@ const RECURRING_RULES: RecurringRule[] = [
     deal_type: '買6送6',
     deal_category: 'buy_n_get_m',
     pattern: 'monthly-6-coffee',
-    dayMatch: (d) => d.getDate() === 6,
+    dayMatch: (d) => d.getUTCDate() === 6,
     startOffset: 0,
     endOffset: 0,
   },
@@ -41,7 +41,7 @@ function formatDateTaiwan(d: Date): string {
 
 export async function generateRecurringPromotions(db: DB): Promise<{ added: number; updated: number }> {
   const now = new Date();
-  const taiwanNow = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Taipei' }));
+  const taiwanNow = new Date(formatDateTaiwan(now) + 'T00:00:00Z');
 
   let added = 0;
   let updated = 0;
@@ -49,7 +49,6 @@ export async function generateRecurringPromotions(db: DB): Promise<{ added: numb
   for (const rule of RECURRING_RULES) {
     if (!rule.dayMatch(taiwanNow)) continue;
 
-    const today = formatDateTaiwan(now);
     const start = formatDateTaiwan(new Date(now.getTime() + rule.startOffset * 86400000));
     const end = formatDateTaiwan(new Date(now.getTime() + rule.endOffset * 86400000));
 
@@ -59,7 +58,7 @@ export async function generateRecurringPromotions(db: DB): Promise<{ added: numb
       deal_type: rule.deal_type,
       deal_category: rule.deal_category,
       start_date: start,
-      end_date: end === start ? null : end,
+      end_date: end,
       recurring_pattern: rule.pattern,
       source: 'recurring',
     });

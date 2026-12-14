@@ -57,7 +57,7 @@ Cloudflare Workers + Hono + D1 + HTMLRewriter（Workers 內建）
 - **Hono**：輕量 Web 框架（與 free2free 一致）
 - **D1**：SQLite 資料庫
 - **HTMLRewriter**：Workers runtime 內建的 Rust 串流 HTML 解析器（零依賴、零 cold-start）
-- **Cron Triggers**：每日自動爬蟲（UTC 6:00 = 台灣 14:00）
+- **Cron Triggers**：每小時查核 LINE 禮物供貨，台灣時間每日 00:00 和 14:00 更新官方公開優惠，14:00 一併更新 CP 值
 
 ---
 
@@ -111,7 +111,17 @@ coffee-promo-api/
 
 ### Cron 排程
 
-每日 UTC 6:00（台灣 14:00）自動執行 `scraper.scrapeAll()`
+每小時整點重新檢查有效優惠的 LINE 禮物供貨與兌換期限，缺貨商品也會繼續檢查。Free2Free 在每小時第 10 分同步結果。
+
+每日台灣時間 00:00（UTC 16:00）更新活動狀態和週期優惠。14:00（UTC 06:00）再次更新並抓取兩家通路的優惠表格。單日活動的開始日和結束日相同，結束日當天仍可購買，兌換期限不作為購買截止日。
+
+舊環境請將 `wrangler.toml.example` 中的 cron 設定同步至 `wrangler.toml`，並依序套用 D1 遷移至 `0006_market_promotions.sql`。歷史重複資料會標為過期，保留既有 ID。
+
+萊爾富（`hilife`）和 OK 超商（`okmart`）沿用每日 00:00、14:00 更新。來送禮商品與 OKmall 公告依官網逐頁同步，公開頁的下架與售完訊息優先。部分組價與兌換期僅出現在活動圖，`src/services/convenience.ts` 依本檔公告或商品編號核對。OKmall 未公開即時庫存。萊爾富門市第二杯活動另取自 NOWnews 有明確起訖日的門市區塊。
+
+全聯（`pxmart`）和美廉社（`simplemart`）可透過 `/promotions?brand=pxmart` 或 `/promotions?brand=simplemart` 查詢。`src/services/markets.ts` 每日 00:00 和 14:00 讀取 NOWnews 超商咖啡優惠專題及找優惠的美廉社刊登內容，依購買期間去重並自動到期。新聞來源標記為 `news`。兌換期與購買期分開處理。這些來源沒有門市即時庫存。
+
+`src/services/official.ts` 每日 00:00、14:00 讀取全家活動、隨買跨店取、Let’s Café、CITY CAFE、OPENPOINT 行動隨時取與 Health GO 合作頁的公開文字。僅圖片和登入後的優惠無法自動擷取。單一來源連線失敗或找不到主要區塊時會記錄錯誤並保留前次資料。`official_promotions` 依來源更新，`verified` 保留人工核對的限期活動。`promotion_catalog` 合併新舊資料，回傳 `purchase_channel`、`eligibility` 與票券期限。供貨欄位為空表示未提供庫存狀態。
 
 ### 觸發爬蟲的方式
 

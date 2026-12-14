@@ -1,9 +1,12 @@
+import { scrapeMarkets } from './services/markets';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import promotionRoutes from './routes/promotions';
 import adminRoutes from './routes/admin';
 import { ScraperService } from './services/scraper';
+import { scrapeOfficial } from './services/official';
 import { generateRecurringPromotions } from './services/recurring';
+import { getTodayTaiwan } from './lib/normalize';
 import { DB } from './lib/db';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -31,12 +34,21 @@ app.onError((err, c) => {
 app.route('/', promotionRoutes);
 app.route('/', adminRoutes);
 
-// ── Cron handler (daily at UTC 6:00 = Taiwan 14:00) ──
-
-const scheduled = async (event: ScheduledEvent, env: Env, ctx: ExecutionContext) => {
-  console.log('[scheduled] Starting scheduled scrape at', new Date().toISOString());
-
+// Recheck linked products hourly. The 14:00 Taipei full scrape already reads stock.
+const scheduled = async (event: ScheduledController, env: Env, ctx: ExecutionContext) => {
+  const hour = new Date(event.scheduledTime).getUTCHours();
   const scraper = new ScraperService(env);
+  if (hour === 16 || hour === 6) {
+    const db = new DB(env.DB);
+    await db.refreshStatuses();
+    await generateRecurringPromotions(db);
+  }
+  if (hour === 16) await Promise.all([scrapeOfficial(env.DB), scrapeMarkets(env.DB)]);
+  if (hour !== 6) {
+    await scraper.refreshGiftStock();
+    await purgeActiveCache(env);
+    return;
+  }
 
   try {
     const results = await scraper.scrapeAll();
@@ -50,11 +62,12 @@ const scheduled = async (event: ScheduledEvent, env: Env, ctx: ExecutionContext)
 
     ctx.waitUntil(purgeActiveCache(env));
     ctx.waitUntil(cleanOldLogs(env));
-    ctx.waitUntil(handleRecurring(env));
+    if (results.some(result => result.error)) throw new Error("Incomplete promotion scrape");
 
     console.log('[scheduled] Scrape completed successfully');
   } catch (err) {
     console.error('[scheduled] Scrape failed:', err);
+    throw err;
   }
 };
 
@@ -62,11 +75,9 @@ async function purgeActiveCache(env: Env): Promise<void> {
   try {
     const cache = caches.default;
     const baseUrl = `https://${env.ENVIRONMENT === 'production' ? 'coffee-promo-api-prod.ffbizs.com' : 'localhost:8788'}`;
-    await Promise.all([
-      cache.delete(new Request(new URL('coffee-promo-api:active:all', baseUrl))),
-      cache.delete(new Request(new URL('coffee-promo-api:active:7-11', baseUrl))),
-      cache.delete(new Request(new URL('coffee-promo-api:active:familymart', baseUrl))),
-    ]);
+    const keys = ['all','7-11','familymart','pxmart','simplemart','hilife','okmart'];
+    await Promise.all(keys.map(key =>
+      cache.delete(new Request(new URL(`/promotions/active/${getTodayTaiwan()}/${key}`, baseUrl)))));
   } catch {
     // Cache purge failure is non-critical
   }
@@ -81,18 +92,6 @@ async function cleanOldLogs(env: Env): Promise<void> {
     }
   } catch {
     // Log cleanup failure is non-critical
-  }
-}
-
-async function handleRecurring(env: Env): Promise<void> {
-  try {
-    const db = new DB(env.DB);
-    const result = await generateRecurringPromotions(db);
-    if (result.added > 0 || result.updated > 0) {
-      console.log(`[scheduled] Recurring: added=${result.added}, updated=${result.updated}`);
-    }
-  } catch (err) {
-    console.error('[scheduled] Recurring generation failed:', err);
   }
 }
 

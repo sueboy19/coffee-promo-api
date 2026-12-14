@@ -1,6 +1,9 @@
-import { DB } from '../lib/db';
+import { scrapeMarkets } from './markets';
+import { ACTIVE_WINDOW, DB } from '../lib/db';
+import { scrapeOfficial } from './official';
+import { readOfferTerms } from '../lib/offerTerms';
 import { parsePromotionTables } from '../lib/parser';
-import { normalizeRow, getTodayTaiwan } from '../lib/normalize';
+import { normalizeRow } from '../lib/normalize';
 import type { StoreBrand, ScrapeResult } from '../types';
 
 const MAX_RETRIES = 2;
@@ -13,9 +16,30 @@ export class ScraperService {
     this.db = new DB(env.DB);
   }
 
+  // Recheck the linked vouchers even while they are hidden by Free2Free.
+  // A timeout is not evidence of restocking. Retain the last known status.
+  async refreshGiftStock(): Promise<void> {
+    const { results } = await this.db.d1.prepare(`
+      SELECT DISTINCT purchase_url FROM promotions
+      WHERE source = 'cpok' AND purchase_url IS NOT NULL AND ${ACTIVE_WINDOW}
+      ORDER BY purchase_url LIMIT 24
+    `).all<{ purchase_url: string }>();
+    const checks = await Promise.all(results.map(row => readOfferTerms('', row.purchase_url)));
+    const updates = checks.flatMap(terms => {
+      if (!terms.availability) return [];
+      return [this.db.d1.prepare(`
+        UPDATE promotions SET availability = ?1, redemption_end_date = ?2, redemption_days = ?3,
+          updated_at = datetime('now')
+        WHERE source = 'cpok' AND purchase_url = ?4 AND ${ACTIVE_WINDOW}
+          AND (availability IS NOT ?1 OR redemption_end_date IS NOT ?2 OR redemption_days IS NOT ?3)
+      `).bind(terms.availability, terms.redemption_end_date, terms.redemption_days, terms.purchase_url)];
+    });
+    if (updates.length) await this.db.d1.batch(updates);
+  }
+
   async scrapeAll(brands?: StoreBrand[]): Promise<ScrapeResult[]> {
-    const allBrands: StoreBrand[] = ['7-11', 'familymart'];
-    const targetBrands = brands?.length ? brands.filter(b => allBrands.includes(b)) : allBrands;
+    const allBrands: ('7-11' | 'familymart')[] = ['7-11', 'familymart'];
+    const targetBrands = brands?.length ? allBrands.filter(b => brands.includes(b)) : allBrands;
 
     const settled = await Promise.allSettled(
       targetBrands.map(brand => this.scrapeBrand(brand))
@@ -36,12 +60,35 @@ export class ScraperService {
       }
     }
 
-    await this.updateExpiredStatuses();
+    await this.db.refreshStatuses();
+    if (!brands?.length || brands.some(b=>b==='hilife' || b==='okmart')) {
+      const counts = await scrapeOfficial(this.db.d1, brands);
+      if (brands?.length) {
+        for (const brand of ['hilife','okmart'] as const) {
+          if (!brands.includes(brand)) continue;
+          const group = counts.filter(r=>brand==='hilife' ? r.feed==='hiA' || r.feed==='hiB' : r.feed==='okapp');
+          results.push({brand,itemsFound:group.reduce((n,r)=>n+(r.count ?? 0),0),itemsAdded:0,itemsUpdated:0,
+            error:group.some(r=>r.count===null) ? 'Incomplete official feed' : undefined});
+        }
+      }
+    }
+
+    if (!brands?.length || brands.some(b => b === 'pxmart' || b === 'simplemart' || b === 'hilife')) {
+      const markets = await scrapeMarkets(this.db.d1, brands);
+      console.log('[market] campaigns', markets);
+      const hilife = results.find(r => r.brand === 'hilife');
+      if (hilife) hilife.itemsFound += markets.hilife;
+      if (brands?.length) {
+        for (const brand of ['pxmart','simplemart'] as const) {
+          if (brands.includes(brand)) results.push({brand, itemsFound: markets[brand], itemsAdded: 0, itemsUpdated: 0});
+        }
+      }
+    }
 
     return results;
   }
 
-  async scrapeBrand(brand: StoreBrand): Promise<ScrapeResult> {
+  async scrapeBrand(brand: '7-11' | 'familymart'): Promise<ScrapeResult> {
     const url = brand === '7-11'
       ? this.env.CPOK_711_URL
       : this.env.CPOK_FAMILYMART_URL;
@@ -59,16 +106,30 @@ export class ScraperService {
         throw new Error(`HTTP ${response.status} from ${url}`);
       }
 
-      const rawRows = await parsePromotionTables(response);
+      const purchaseUrls = new Map<string[], string>();
+      const channels = new Map<string[], string>();
+      const article: { reference?: string; purchaseUrls: typeof purchaseUrls; channels: typeof channels } = { purchaseUrls, channels };
+      const rawRows = await parsePromotionTables(response, article);
 
       const normalized = rawRows
-        .map(row => normalizeRow(row, brand))
+        .map(row => {
+          const promo = normalizeRow(row, brand, article.reference);
+          return promo && { ...promo, channel: channels.get(row), period: row[2] || '', url: purchaseUrls.get(row) ?? null };
+        })
         .filter((p): p is NonNullable<typeof p> => p !== null);
 
+      if (!normalized.length) throw new Error('Empty promotion table');
       let itemsAdded = 0;
       const activeIds: number[] = [];
 
+      const giftLinks = [...new Set(normalized.filter(p => p.deal_category === 'bogo' && p.url).map(p => p.url!))].slice(0, 12);
+      const giftTerms = new Map(await Promise.all(giftLinks.map(async url =>
+        [url, await readOfferTerms('', url)] as const)));
+
       for (const promo of normalized) {
+        const terms = await readOfferTerms(promo.period, null);
+        const gift = promo.url && giftTerms.get(promo.url);
+        if (gift) Object.assign(terms, gift, { purchase_condition: terms.purchase_condition });
         const { id, added } = await this.db.upsertPromotion({
           store_brand: brand,
           product_name: promo.product_name,
@@ -78,6 +139,8 @@ export class ScraperService {
           end_date: promo.end_date,
           source: 'cpok',
           source_url: url,
+          terms,
+          channel: terms.purchase_url ? 'LINE 禮物' : promo.channel ?? null,
         });
         if (added) itemsAdded++;
         activeIds.push(id);
@@ -129,16 +192,5 @@ export class ScraperService {
       }
     }
     throw new Error(`Fetch failed after ${retries + 1} attempts: ${url}`);
-  }
-
-  private async updateExpiredStatuses(): Promise<void> {
-    const today = getTodayTaiwan();
-    await this.db.d1
-      .prepare(
-        `UPDATE promotions SET status = 'expired', updated_at = datetime('now')
-         WHERE status = 'active' AND end_date IS NOT NULL AND end_date < ?`
-      )
-      .bind(today)
-      .run();
   }
 }

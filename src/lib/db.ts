@@ -1,5 +1,6 @@
 import type {
   Promotion,
+  OfferTerms,
   ScrapeLog,
   PromotionQuery,
   StoreBrand,
@@ -8,6 +9,11 @@ import type {
   ScrapeLogStatus,
 } from '../types';
 import { getTodayTaiwan } from './normalize';
+
+// Evaluate the Taiwan business day at read time as well as during scheduled maintenance.
+export const ACTIVE_WINDOW = `status = 'active'
+  AND (start_date IS NULL OR start_date <= date('now', '+8 hours'))
+  AND (end_date IS NULL OR end_date >= date('now', '+8 hours'))`;
 
 export class DB {
   /** Exposed for direct SQL access when needed */
@@ -50,7 +56,7 @@ export class DB {
   }
 
   async getPromotionById(id: number): Promise<Promotion | null> {
-    return this.d1.prepare('SELECT * FROM promotions WHERE id = ?').bind(id).first<Promotion>();
+    return this.d1.prepare('SELECT * FROM promotion_catalog WHERE id = ?').bind(id).first<Promotion>();
   }
 
   async listPromotions(query: PromotionQuery = {}): Promise<{ data: Promotion[]; total: number }> {
@@ -61,7 +67,9 @@ export class DB {
       conditions.push('store_brand = ?');
       values.push(query.brand);
     }
-    if (query.status) {
+    if (query.status === 'active') {
+      conditions.push(ACTIVE_WINDOW);
+    } else if (query.status) {
       conditions.push('status = ?');
       values.push(query.status);
     }
@@ -75,12 +83,12 @@ export class DB {
     const offset = query.offset || 0;
 
     const countResult = await this.d1
-      .prepare(`SELECT COUNT(*) as total FROM promotions ${where}`)
+      .prepare(`SELECT COUNT(*) as total FROM promotion_catalog ${where}`)
       .bind(...values)
       .first<{ total: number }>();
 
     const result = await this.d1
-      .prepare(`SELECT * FROM promotions ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .prepare(`SELECT * FROM promotion_catalog ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
       .bind(...values, limit, offset)
       .all<Promotion>();
 
@@ -88,9 +96,8 @@ export class DB {
   }
 
   async listActivePromotions(brand?: StoreBrand): Promise<Promotion[]> {
-    const today = getTodayTaiwan();
-    let sql = `SELECT * FROM promotions WHERE status = 'active' AND (end_date IS NULL OR end_date >= ?)`;
-    const values: any[] = [today];
+    let sql = `SELECT * FROM promotion_catalog WHERE ${ACTIVE_WINDOW}`;
+    const values: string[] = [];
 
     if (brand) {
       sql += ` AND store_brand = ?`;
@@ -100,6 +107,19 @@ export class DB {
     sql += ` ORDER BY store_brand, start_date DESC`;
     const result = await this.d1.prepare(sql).bind(...values).all<Promotion>();
     return result.results || [];
+  }
+
+  async refreshStatuses(): Promise<void> {
+    const today = getTodayTaiwan();
+    // Rows withdrawn by the source must stay expired even if their date is still valid.
+    await this.d1.prepare(`UPDATE promotions SET status = CASE
+      WHEN end_date < ?1 THEN 'expired'
+      WHEN start_date > ?1 THEN 'upcoming'
+      ELSE 'active' END, updated_at = datetime('now')
+      WHERE status IN ('active', 'upcoming') AND (
+        end_date < ?1 OR (status = 'active' AND start_date > ?1)
+        OR (status = 'upcoming' AND (start_date IS NULL OR start_date <= ?1))
+      )`).bind(today).run();
   }
 
   async updatePromotion(id: number, updates: Partial<Pick<Promotion, 'deal_type' | 'deal_category' | 'start_date' | 'end_date' | 'status' | 'source_url'>>): Promise<Promotion | null> {
@@ -150,7 +170,11 @@ export class DB {
     end_date: string | null;
     source: string;
     source_url?: string;
+    terms: OfferTerms;
+    channel: string | null;
   }): Promise<{ id: number; added: boolean }> {
+    const t = p.terms;
+    const terms = [p.channel, t.purchase_condition, t.purchase_url, t.redemption_end_date, t.redemption_days, t.availability];
     // SELECT first because ON CONFLICT with NULLs is unreliable.
     // Don't filter by status — expired records still occupy the UNIQUE slot.
     const existing = await this.d1
@@ -163,21 +187,24 @@ export class DB {
     if (existing) {
       await this.d1
         .prepare(
-          `UPDATE promotions SET deal_type = ?, deal_category = ?, status = 'active', source_url = ?, scraped_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
+          `UPDATE promotions SET deal_type = ?, deal_category = ?, status = 'active', source_url = ?,
+           purchase_channel = ?, purchase_condition = ?, purchase_url = ?, redemption_end_date = ?, redemption_days = ?, availability = ?,
+           scraped_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`
         )
-        .bind(p.deal_type, p.deal_category, p.source_url ?? null, existing.id)
+        .bind(p.deal_type, p.deal_category, p.source_url ?? null, ...terms, existing.id)
         .run();
       return { id: existing.id, added: false };
     }
 
     const result = await this.d1
       .prepare(
-        `INSERT INTO promotions (store_brand, product_name, deal_type, deal_category, start_date, end_date, status, source, source_url, scraped_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, datetime('now'))`
+        `INSERT INTO promotions (store_brand, product_name, deal_type, deal_category, start_date, end_date, status, source, source_url,
+          purchase_channel, purchase_condition, purchase_url, redemption_end_date, redemption_days, availability, scraped_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
       )
       .bind(
         p.store_brand, p.product_name, p.deal_type, p.deal_category,
-        p.start_date, p.end_date, p.source, p.source_url ?? null
+        p.start_date, p.end_date, p.source, p.source_url ?? null, ...terms
       )
       .run();
 
@@ -196,7 +223,7 @@ export class DB {
     const result = await this.d1
       .prepare(
         `UPDATE promotions SET status = 'expired', updated_at = datetime('now')
-         WHERE store_brand = ? AND status = 'active' AND source = 'cpok'
+         WHERE store_brand = ? AND status IN ('active','upcoming') AND source = 'cpok'
            AND id NOT IN (${placeholders})`
       )
       .bind(brand, ...activeIds)
